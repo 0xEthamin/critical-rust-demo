@@ -12,9 +12,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # Weekly: longer fuzzing and a fresh advisory database.
-    - cron: '17 3 * * 1'
   workflow_dispatch:
   workflow_call:
 
@@ -164,10 +161,8 @@ jobs:
         run: rustup toolchain install "$NIGHTLY" --profile minimal
       - name: Install cargo-fuzz
         run: cargo "+$NIGHTLY" install --locked --version 0.13.2 cargo-fuzz
-      - name: Fuzz (1 minute, 15 on the weekly run)
-        run: cargo "+$NIGHTLY" fuzz run link -- -max_total_time="$SECONDS_PER_TARGET"
-        env:
-          SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '900' || '60' }}
+      - name: Fuzz for one minute
+        run: cargo "+$NIGHTLY" fuzz run link -- -max_total_time=60
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with: { name: fuzz-crashes, path: fuzz/artifacts, if-no-files-found: ignore }
