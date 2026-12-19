@@ -1,0 +1,7 @@
+target/
+mutants.out*/
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/coverage/
+lcov.info
+*.cdx.json

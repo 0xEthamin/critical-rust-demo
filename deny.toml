@@ -1,0 +1,23 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Anything not listed here needs a deliberate decision.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+# The fuzzer runtime carries the LLVM licence. It stays out of the product.
+exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
+# The product and the fuzz workspace share this file and use different licences.
+unused-allowed-license = "allow"
+unused-license-exception = "allow"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

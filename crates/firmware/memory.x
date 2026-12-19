@@ -1,0 +1,6 @@
+/* Arm MPS2+ AN505 (Cortex-M33), secure aliases. */
+MEMORY
+{
+  FLASH : ORIGIN = 0x10000000, LENGTH = 512K
+  RAM   : ORIGIN = 0x38000000, LENGTH = 64K
+}

@@ -1,0 +1,5 @@
+# A mutant is a small bug injected into the code. A mutant that survives the
+# tests shows behaviour that no test checks.
+test_workspace = true
+# Kani runs the proofs. The test suite cannot see them.
+exclude_globs = ["**/proofs.rs"]

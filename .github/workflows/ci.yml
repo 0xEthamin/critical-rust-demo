@@ -1,0 +1,214 @@
+# Each job answers one question. `gate` is the only required check to configure
+# in the branch protection rules.
+#
+# Supply chain rules of this file:
+# - A commit SHA pins each action. A tag can move, a SHA cannot.
+# - A version pins each tool. `rust-toolchain.toml` pins the compiler.
+# - The token is read-only. No job holds a secret.
+# - No cache: a poisoned cache would survive a clean commit.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly: longer fuzzing and a fresh advisory database.
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  # Miri and the fuzzer need a nightly compiler. The product does not.
+  NIGHTLY: nightly-2026-12-16
+  TARGET: thumbv8m.main-none-eabihf
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Does it follow the rules?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Style (Allman, ASCII, comment prose)
+        run: cargo xtask style
+      - name: Traceability (requirement, code, test, proof)
+        run: cargo xtask trace | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Clippy on the host
+        run: cargo clippy --workspace --exclude firmware --all-targets --locked -- -D warnings
+      - name: Clippy on the target
+        run: cargo clippy -p firmware --target "$TARGET" --locked -- -D warnings
+      - name: Documentation
+        run: cargo doc --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Does it work? (tests, 100% coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with: { tool: cargo-llvm-cov@0.9.4 }
+      # The report leaves out the tests, the `main` of xtask and `table.rs`,
+      # which holds constants that the compiler evaluates.
+      - name: Tests, all lines covered
+        run: |
+          cargo llvm-cov --locked --fail-under-lines 100 \
+            --ignore-filename-regex '(tests\.rs|tests/|table\.rs|main\.rs)'
+      - name: Product code, all regions covered
+        run: |
+          cargo llvm-cov report --fail-under-regions 100 \
+            --ignore-filename-regex '(tests\.rs|tests/|table\.rs|xtask/)'
+      - name: Export the report
+        run: cargo llvm-cov report --lcov --output-path lcov.info
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: coverage, path: lcov.info }
+
+  target:
+    name: Does it work on the chip? (emulated Cortex-M33)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-system-arm
+      - name: Run the acceptance scenarios
+        run: timeout 120 cargo run --release --locked -p firmware --target "$TARGET"
+
+  mutants:
+    name: Do the tests catch bugs? (mutation testing)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with: { tool: cargo-mutants@27.1.0 }
+      - name: Inject bugs, expect failures
+        run: cargo mutants --package trip-core --package scenarios
+
+  proofs:
+    name: Is it true for all inputs? (Kani)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install Kani
+        run: |
+          rustup toolchain install
+          cargo install --locked --version 0.68.0 kani-verifier
+          cargo kani setup
+      - name: Prove the requirements
+        run: cargo kani --package trip-core
+
+  miri:
+    name: Is it portable? (Miri, ${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 32-bit like the target.
+          - { arch: i686, triple: i686-unknown-linux-gnu }
+          # Big-endian, to expose byte order mistakes.
+          - { arch: s390x, triple: s390x-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned nightly
+        run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      # Without the property tests: proptest takes minutes under the interpreter.
+      - name: Interpret the unit tests and the acceptance scenarios
+        run: |
+          cargo "+$NIGHTLY" miri test --locked --target "$TRIPLE" \
+            -p trip-core -p scenarios --lib --test host
+        env:
+          TRIPLE: ${{ matrix.triple }}
+
+  fuzz:
+    name: Does it resist hostile input? (fuzzing)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned nightly
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - name: Install cargo-fuzz
+        run: cargo "+$NIGHTLY" install --locked --version 0.13.2 cargo-fuzz
+      - name: Fuzz (1 minute, 15 on the weekly run)
+        run: cargo "+$NIGHTLY" fuzz run link -- -max_total_time="$SECONDS_PER_TARGET"
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '900' || '60' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with: { name: fuzz-crashes, path: fuzz/artifacts, if-no-files-found: ignore }
+
+  supply-chain:
+    name: Can we trust what we import?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with: { tool: 'cargo-deny@0.22.3,zizmor@1.33.1' }
+      - name: Dependencies (advisories, licences, sources)
+        run: |
+          cargo deny --locked check
+          cargo deny --locked --manifest-path fuzz/Cargo.toml check
+      - name: Workflows, security
+        run: zizmor --offline .github
+      - name: Workflows, syntax
+        env:
+          URL: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/actionlint.tgz" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/actionlint.tgz" | sha256sum --check
+          tar --extract --file "$RUNNER_TEMP/actionlint.tgz" --directory "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+
+  gate:
+    name: gate
+    if: always()
+    needs: [lint, test, target, mutants, proofs, miri, fuzz, supply-chain]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the success of each job
+        run: |
+          echo "$RESULTS"
+          [ "$(jq 'all(.[]; .result == "success")' <<< "$RESULTS")" = true ]
+        env:
+          RESULTS: ${{ toJSON(needs) }}

@@ -1,0 +1,24 @@
+# Detached workspace: fuzzing needs a nightly compiler.
+[workspace]
+
+[package]
+name = "fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+scenarios = { path = "../crates/scenarios" }
+trip-core = { path = "../crates/trip-core" }
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false

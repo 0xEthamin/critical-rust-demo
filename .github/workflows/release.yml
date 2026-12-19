@@ -1,0 +1,90 @@
+# Push a tag `vX.Y.Z` to build, attest and publish the firmware.
+#
+# Two machines build the binary in two directories. The release stops unless
+# the results match bit for bit. The job that publishes compiles nothing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] actionlint 1.7 only knows this form
+    permissions:
+      contents: read
+
+  build:
+    name: Build ${{ matrix.copy }}
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        copy: [first, second]
+    env:
+      COPY: ${{ matrix.copy }}
+      TARGET: thumbv8m.main-none-eabihf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: 'src-${{ matrix.copy }}' }
+      - name: Build
+        working-directory: src-${{ matrix.copy }}
+        run: |
+          rustup toolchain install
+          version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq --raw-output '.packages[] | select(.name == "firmware").version')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+          CARGO_HOME="$RUNNER_TEMP/home-$COPY" \
+            cargo build --release --locked -p firmware --target "$TARGET"
+          mkdir "$RUNNER_TEMP/out"
+          cp "target/$TARGET/release/firmware" "$RUNNER_TEMP/out/firmware.elf"
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        if: matrix.copy == 'first'
+        with: { tool: cargo-cyclonedx@0.5.10 }
+      - name: List the components (SBOM)
+        if: matrix.copy == 'first'
+        working-directory: src-${{ matrix.copy }}
+        run: |
+          cargo cyclonedx --format json --target "$TARGET" --manifest-path crates/firmware/Cargo.toml
+          cp crates/firmware/firmware*.cdx.json "$RUNNER_TEMP/out/firmware.cdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'build-${{ matrix.copy }}', path: '${{ runner.temp }}/out', if-no-files-found: error }
+
+  publish:
+    name: Compare, attest, publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Creates the release.
+      id-token: write # Identifies this workflow to the signing service.
+      attestations: write # Stores the provenance.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Require identical binaries
+        run: |
+          cmp build-first/firmware.elf build-second/firmware.elf
+          cd build-first && sha256sum firmware.elf firmware.cdx.json | tee SHA256SUMS
+      - name: Sign the provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with: { subject-path: build-first/firmware.elf }
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes build-first/*
+        env:
+          GH_TOKEN: ${{ github.token }}

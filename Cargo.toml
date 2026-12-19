@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+# The firmware only builds for the microcontroller, so plain `cargo test` skips it.
+default-members = ["crates/trip-core", "crates/scenarios", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+scenarios = { path = "crates/scenarios" }
+trip-core = { path = "crates/trip-core" }
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(kani)"] }
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+# Operations that can panic or lose data need an explicit, reviewed exception.
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+missing_docs_in_private_items = "deny"
+panic = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+panic = "abort"
